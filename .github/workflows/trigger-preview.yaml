@@ -1,8 +1,13 @@
 name: Trigger Vercel Preview
+permissions:
+  contents: read
+  pull-requests: read
 env:
   VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
   VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
   GITHUB_TOKEN: ${{ secrets.WORKFLOW_KEY }}
+  OPENPROJECT_BASE_URL: ${{ secrets.OPENPROJECT_API_URL }}
+  OPENPROJECT_API_TOKEN: ${{ secrets.OPENPROJECT_API_TOKEN }}
 
 on:
   pull_request:
@@ -46,5 +51,52 @@ jobs:
         run: echo "url=$(tail -1 deploy.log)">> $GITHUB_OUTPUT
 
       - name: Comment Deployment URL on PR
+        env:
+          GH_TOKEN: ${{ env.GITHUB_TOKEN }}
         run: |
-          gh pr comment ${{ github.event.number }} -b "Deployment URL: ${{ steps.seturl.outputs.url }}"
+          PR_URL="https://github.com/${{ github.repository_owner }}/${{ github.event.repository.name }}/pull/${{ github.event.number }}"
+          WP_URL="${{ env.OPENPROJECT_BASE_URL }}/work_packages/${{ steps.extract_wp.outputs.work_package_id }}"
+          gh pr comment ${{ github.event.number }} -b "🚀 Preview deployment: ${{ steps.seturl.outputs.url }}"
+
+      - name: Get PR title
+        id: pr_title
+        run: |
+          echo "title<<EOF" >> $GITHUB_OUTPUT
+          echo "${{ github.event.pull_request.title }}" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        shell: bash
+
+      - name: Extract work package ID from PR title
+        id: extract_wp
+        run: |
+          TITLE="${{ steps.pr_title.outputs.title }}"
+          if [[ "$TITLE" =~ \[#([0-9]+)\] ]]; then
+            echo "work_package_id=${BASH_REMATCH[1]}" >> $GITHUB_OUTPUT
+          elif [[ "$TITLE" =~ OP#([0-9]+) ]]; then
+            echo "work_package_id=${BASH_REMATCH[1]}" >> $GITHUB_OUTPUT
+          elif [[ "$TITLE" =~ OP-([0-9]+) ]]; then
+            echo "work_package_id=${BASH_REMATCH[1]}" >> $GITHUB_OUTPUT
+          elif [[ "$TITLE" =~ OP[[:space:]_]?([0-9]+) ]]; then
+            echo "work_package_id=${BASH_REMATCH[1]}" >> $GITHUB_OUTPUT
+          else
+            echo "work_package_id=" >> $GITHUB_OUTPUT
+          fi
+        shell: bash
+
+      - name: Send deployment URL to OpenProject activity
+        if: github.event.action != 'edited' && steps.extract_wp.outputs.work_package_id != ''
+        env:
+          OPENPROJECT_BASE_URL: ${{ secrets.OPENPROJECT_API_URL }}
+          OPENPROJECT_API_TOKEN: ${{ secrets.OPENPROJECT_API_TOKEN }}
+          WP_ID: ${{ steps.extract_wp.outputs.work_package_id }}
+          DEPLOY_URL: ${{ steps.seturl.outputs.url }}
+          PR_NUMBER: ${{ github.event.number }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          PR_URL="https://github.com/$REPO_OWNER/$REPO_NAME/pull/$PR_NUMBER"
+          ACTIVITY_TEXT="Vercel Preview deployment URL: <a href=\\\"$DEPLOY_URL\\\" style=\\\"color: #1f883d; text-decoration: underline;\\\">$DEPLOY_URL</a> (<u><a href=\\\"$PR_URL\\\" style=\\\"color: #0366d6;\\\">PR #$PR_NUMBER</a></u>)"
+          curl -sS -X POST "$OPENPROJECT_BASE_URL/api/v3/work_packages/$WP_ID/activities" \
+            -u "apikey:$OPENPROJECT_API_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"comment\": {\"raw\": \"${ACTIVITY_TEXT}\"}}"

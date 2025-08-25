@@ -1,0 +1,541 @@
+name: Sync PR events to OpenProject (GitHub UI Style)
+
+on:
+  pull_request:
+    branches: [develop]
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - closed
+      - edited
+      - review_requested
+      - review_request_removed
+      - ready_for_review
+      - converted_to_draft
+      - assigned
+      - unassigned
+      - labeled
+      - unlabeled
+      - locked
+      - unlocked
+      - auto_merge_enabled
+      - auto_merge_disabled
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  notify-openproject:
+    runs-on: ubuntu-latest
+    env:
+      OPENPROJECT_BASE_URL: ${{ secrets.OPENPROJECT_API_URL }}
+      OPENPROJECT_API_TOKEN: ${{ secrets.OPENPROJECT_API_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Determine context & gate by base=develop
+        id: ctx
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EVENT="${{ github.event_name }}"
+          REPO="${{ github.repository }}"
+          ACTOR="${{ github.actor }}"
+
+          echo "event_name=$EVENT" >> $GITHUB_OUTPUT
+          echo "repo=$REPO" >> $GITHUB_OUTPUT
+          echo "actor=$ACTOR" >> $GITHUB_OUTPUT
+
+          # Defaults
+          PR_NUMBER=""
+          PR_TITLE=""
+          PR_URL=""
+          PR_AUTHOR_LOGIN=""
+          PR_AUTHOR_URL=""
+          PR_UPDATED_AT=""
+          PR_BASE_REF=""
+          PR_HEAD_REF=""
+          IS_PR_COMMENT="false"
+          COMMENT_BODY=""
+          COMMENT_URL=""
+          REVIEW_BODY=""
+
+          if [[ "$EVENT" == "pull_request" ]]; then
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            PR_TITLE="${{ github.event.pull_request.title }}"
+            PR_URL="${{ github.event.pull_request.html_url }}"
+            PR_AUTHOR_LOGIN="${{ github.event.pull_request.user.login }}"
+            PR_AUTHOR_URL="${{ github.event.pull_request.user.html_url }}"
+            PR_UPDATED_AT="${{ github.event.pull_request.updated_at }}"
+            PR_BASE_REF="${{ github.event.pull_request.base.ref }}"
+            PR_HEAD_REF="${{ github.event.pull_request.head.ref }}"
+          elif [[ "$EVENT" == "pull_request_review" ]]; then
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            PR_TITLE="${{ github.event.pull_request.title }}"
+            PR_URL="${{ github.event.pull_request.html_url }}"
+            PR_AUTHOR_LOGIN="${{ github.event.pull_request.user.login }}"
+            PR_AUTHOR_URL="${{ github.event.pull_request.user.html_url }}"
+            PR_UPDATED_AT="${{ github.event.pull_request.updated_at }}"
+            PR_BASE_REF="${{ github.event.pull_request.base.ref }}"
+            PR_HEAD_REF="${{ github.event.pull_request.head.ref }}"
+            REVIEW_BODY="${{ github.event.review.body }}"
+          elif [[ "$EVENT" == "issue_comment" ]]; then
+            # This can be on Issues OR PRs. Only proceed if it's a PR.
+            if [[ -n "${{ github.event.issue.pull_request.url }}" ]]; then
+              IS_PR_COMMENT="true"
+              PR_NUMBER="${{ github.event.issue.number }}"
+              COMMENT_BODY="${{ github.event.comment.body }}"
+              COMMENT_URL="${{ github.event.comment.html_url }}"
+              # Fetch full PR to get base.ref
+              PR_JSON=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER")
+              PR_TITLE=$(echo "$PR_JSON" | jq -r '.title // ""')
+              PR_URL=$(echo "$PR_JSON" | jq -r '.html_url // ""')
+              PR_AUTHOR_LOGIN=$(echo "$PR_JSON" | jq -r '.user.login // ""')
+              PR_AUTHOR_URL=$(echo "$PR_JSON" | jq -r '.user.html_url // ""')
+              PR_UPDATED_AT=$(echo "$PR_JSON" | jq -r '.updated_at // ""')
+              PR_BASE_REF=$(echo "$PR_JSON" | jq -r '.base.ref // ""')
+              PR_HEAD_REF=$(echo "$PR_JSON" | jq -r '.head.ref // ""')
+            fi
+          fi
+
+          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          echo "pr_title<<EOF" >> $GITHUB_OUTPUT
+          echo "$PR_TITLE" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "pr_url=$PR_URL" >> $GITHUB_OUTPUT
+          echo "pr_author_login=$PR_AUTHOR_LOGIN" >> $GITHUB_OUTPUT
+          echo "pr_author_url=$PR_AUTHOR_URL" >> $GITHUB_OUTPUT
+          echo "pr_updated_at=$PR_UPDATED_AT" >> $GITHUB_OUTPUT
+          echo "pr_base_ref=$PR_BASE_REF" >> $GITHUB_OUTPUT
+          echo "pr_head_ref=$PR_HEAD_REF" >> $GITHUB_OUTPUT
+          echo "is_pr_comment=$IS_PR_COMMENT" >> $GITHUB_OUTPUT
+          echo "comment_body<<EOF" >> $GITHUB_OUTPUT
+          echo "$COMMENT_BODY" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "comment_url=$COMMENT_URL" >> $GITHUB_OUTPUT
+          echo "review_body<<EOF" >> $GITHUB_OUTPUT
+          echo "$REVIEW_BODY" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          # Gate: only proceed if base is develop
+          if [[ "$EVENT" == "issue_comment" && "$IS_PR_COMMENT" != "true" ]]; then
+            echo "Not a PR comment. Skipping."
+            echo "skip_reason=not_pr" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          if [[ "$PR_BASE_REF" != "develop" ]]; then
+            echo "PR base is '$PR_BASE_REF', not 'develop'. Skipping."
+            echo "skip_reason=not_develop" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          echo "skip_reason=" >> $GITHUB_OUTPUT
+
+      - name: Stop if skipped by base branch / not PR
+        if: steps.ctx.outputs.skip_reason != ''
+        run: |
+          echo "Skipped: ${{ steps.ctx.outputs.skip_reason }}"
+
+      - name: Extract Work Package ID from title
+        if: steps.ctx.outputs.skip_reason == ''
+        id: wp
+        shell: bash
+        run: |
+          TITLE="${{ steps.ctx.outputs.pr_title }}"
+          echo "Title: $TITLE"
+          if [[ "$TITLE" =~ \[#([0-9]+)\] ]]; then
+            WP_ID="${BASH_REMATCH[1]}"
+          elif [[ "$TITLE" =~ OP#([0-9]+) ]]; then
+            WP_ID="${BASH_REMATCH[1]}"
+          elif [[ "$TITLE" =~ OP-([0-9]+) ]]; then
+            WP_ID="${BASH_REMATCH[1]}"
+          elif [[ "$TITLE" =~ OP[[:space:]_]?([0-9]+) ]]; then
+            WP_ID="${BASH_REMATCH[1]}"
+          else
+            WP_ID=""
+          fi
+
+          if [[ -n "$WP_ID" ]]; then
+            echo "Found Work Package ID: $WP_ID"
+            echo "id=$WP_ID" >> $GITHUB_OUTPUT
+          else
+            echo "No Work Package ID found. Skipping."
+            echo "id=" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build GitHub-style activity & post to OpenProject
+        if: steps.ctx.outputs.skip_reason == '' && steps.wp.outputs.id != ''
+        id: post
+        shell: bash
+        env:
+          WP_ID: ${{ steps.wp.outputs.id }}
+        run: |
+          set -euo pipefail
+
+          EVENT="${{ steps.ctx.outputs.event_name }}"
+          ACTOR="${{ steps.ctx.outputs.actor }}"
+          REPO="${{ steps.ctx.outputs.repo }}"
+          PR_NUM="${{ steps.ctx.outputs.pr_number }}"
+          PR_TITLE="${{ steps.ctx.outputs.pr_title }}"
+          PR_URL="${{ steps.ctx.outputs.pr_url }}"
+          PR_AUTHOR_LOGIN="${{ steps.ctx.outputs.pr_author_login }}"
+          PR_AUTHOR_URL="${{ steps.ctx.outputs.pr_author_url }}"
+          PR_UPDATED_AT="${{ steps.ctx.outputs.pr_updated_at }}"
+          PR_BASE_REF="${{ steps.ctx.outputs.pr_base_ref }}"
+          PR_HEAD_REF="${{ steps.ctx.outputs.pr_head_ref }}"
+          COMMENT_BODY="${{ steps.ctx.outputs.comment_body }}"
+          COMMENT_URL="${{ steps.ctx.outputs.comment_url }}"
+          REVIEW_BODY="${{ steps.ctx.outputs.review_body }}"
+
+          ACTION="${{ github.event.action }}"
+          MERGED="${{ github.event.pull_request.merged || '' }}"
+          REVIEW_STATE="${{ github.event.review.state || '' }}"
+          REVIEWER_LOGIN="${{ github.event.review.user.login || '' }}"
+          REVIEWER_URL="${{ github.event.review.user.html_url || '' }}"
+          COMMENTER_LOGIN="${{ github.event.comment.user.login || '' }}"
+          COMMENTER_URL="${{ github.event.comment.user.html_url || '' }}"
+          REQUESTED_REVIEWER_LOGIN="${{ github.event.requested_reviewer.login || '' }}"
+          REQUESTED_REVIEWER_URL="${{ github.event.requested_reviewer.html_url || '' }}"
+          REQUESTED_TEAM_SLUG="${{ github.event.requested_team.slug || '' }}"
+          REQUESTED_TEAM_NAME="${{ github.event.requested_team.name || '' }}"
+          ORG="${{ github.repository_owner }}"
+
+          # Decide status label, color, icon and activity description
+          STATUS_LABEL=""
+          STATUS_COLOR="#6a737d"
+          STATUS_ICON=""
+          ACTIVITY_ICON=""
+          ACTIVITY_DESC=""
+          ACTIVITY_USER="$ACTOR"
+          ACTIVITY_USER_URL="https://github.com/$ACTOR"
+
+          if [[ "$EVENT" == "pull_request" ]]; then
+            case "$ACTION" in
+              "closed")
+                if [[ "$MERGED" == "true" ]]; then
+                  STATUS_LABEL="Merged"; STATUS_COLOR="#8250df"; STATUS_ICON="🎯"
+                  ACTIVITY_ICON="🎯"; ACTIVITY_DESC="merged this pull request"
+                else
+                  STATUS_LABEL="Closed"; STATUS_COLOR="#cf222e"; STATUS_ICON="❌"
+                  ACTIVITY_ICON="❌"; ACTIVITY_DESC="closed this pull request"
+                fi
+                ;;
+              "opened") 
+                STATUS_LABEL="Opened"; STATUS_COLOR="#1f883d"; STATUS_ICON="🔓"
+                ACTIVITY_DESC="opened this pull request"
+                ;;
+              "synchronize") 
+                STATUS_LABEL="Synchronized"; STATUS_COLOR="#656d76"; STATUS_ICON="🔄"
+                ACTIVITY_DESC="pushed new commits"
+                ;;
+              "ready_for_review") 
+                STATUS_LABEL="Ready for review"; STATUS_COLOR="#0969da"; STATUS_ICON="👀"
+                ACTIVITY_DESC="marked this pull request as ready for review"
+                ;;
+              "converted_to_draft") 
+                STATUS_LABEL="Draft"; STATUS_COLOR="#656d76"; STATUS_ICON="📝"
+                ACTIVITY_DESC="converted this pull request to draft"
+                ;;
+              "review_requested") 
+                STATUS_LABEL="Review requested"; STATUS_COLOR="#0969da"; STATUS_ICON="👀"
+                # Describe from whom the review was requested
+                if [[ -n "$REQUESTED_REVIEWER_LOGIN" ]]; then
+                  ACTIVITY_DESC="requested a review from @$REQUESTED_REVIEWER_LOGIN"
+                elif [[ -n "$REQUESTED_TEAM_SLUG" ]]; then
+                  TEAM_DISPLAY="$REQUESTED_TEAM_NAME"
+                  if [[ -z "$TEAM_DISPLAY" ]]; then TEAM_DISPLAY="$REQUESTED_TEAM_SLUG"; fi
+                  ACTIVITY_DESC="requested a review from team $TEAM_DISPLAY"
+                else
+                  ACTIVITY_DESC="requested a review"
+                fi
+                ;;
+              "review_request_removed") 
+                STATUS_LABEL="Review removed"; STATUS_COLOR="#656d76"; STATUS_ICON="🔄"
+                if [[ -n "$REQUESTED_REVIEWER_LOGIN" ]]; then
+                  ACTIVITY_DESC="removed a review request from @$REQUESTED_REVIEWER_LOGIN"
+                elif [[ -n "$REQUESTED_TEAM_SLUG" ]]; then
+                  TEAM_DISPLAY="$REQUESTED_TEAM_NAME"
+                  if [[ -z "$TEAM_DISPLAY" ]]; then TEAM_DISPLAY="$REQUESTED_TEAM_SLUG"; fi
+                  ACTIVITY_DESC="removed a team review request from $TEAM_DISPLAY"
+                else
+                  ACTIVITY_DESC="removed a review request"
+                fi
+                ;;
+              "reopened") 
+                STATUS_LABEL="Reopened"; STATUS_COLOR="#1f883d"; STATUS_ICON="🔓"
+                ACTIVITY_DESC="reopened this pull request"
+                ;;
+              "edited") 
+                STATUS_LABEL="Updated"; STATUS_COLOR="#8250df"; STATUS_ICON="✏️"
+                ACTIVITY_DESC="updated this pull request"
+                ;;
+              *) 
+                STATUS_LABEL="$ACTION"; STATUS_COLOR="#656d76"; STATUS_ICON="🔄"
+                ACTIVITY_DESC="has been $ACTION"
+                ;;
+            esac
+          elif [[ "$EVENT" == "pull_request_review" ]]; then
+            ACTIVITY_USER="$REVIEWER_LOGIN"
+            ACTIVITY_USER_URL="$REVIEWER_URL"
+            case "$REVIEW_STATE" in
+              "approved") 
+                STATUS_LABEL="Approved"; STATUS_COLOR="#1f883d"; STATUS_ICON="✅"
+                ACTIVITY_DESC="has been approved"
+                ;;
+              "changes_requested") 
+                STATUS_LABEL="Changes requested"; STATUS_COLOR="#cf222e"; STATUS_ICON="🔴"
+                ACTIVITY_DESC="has changes requested"
+                ;;
+              "commented"|"") 
+                STATUS_LABEL="Reviewed"; STATUS_COLOR="#0969da"; STATUS_ICON="💬"
+                ACTIVITY_DESC="has been reviewed"
+                ;;
+              *) 
+                STATUS_LABEL="Review"; STATUS_COLOR="#656d76"; STATUS_ICON="👀"
+                ACTIVITY_DESC="has been reviewed"
+                ;;
+            esac
+          elif [[ "$EVENT" == "issue_comment" ]]; then
+            ACTIVITY_USER="$COMMENTER_LOGIN"
+            ACTIVITY_USER_URL="$COMMENTER_URL"
+            case "$ACTION" in
+              "created") 
+                STATUS_LABEL="Commented"; STATUS_COLOR="#0969da"; STATUS_ICON="💬"
+                ACTIVITY_DESC="has a new comment"
+                ;;
+              "edited") 
+                STATUS_LABEL="Comment edited"; STATUS_COLOR="#8250df"; STATUS_ICON="✏️"
+                ACTIVITY_DESC="has an edited comment"
+                ;;
+              "deleted") 
+                STATUS_LABEL="Comment deleted"; STATUS_COLOR="#cf222e"; STATUS_ICON="🗑️"
+                ACTIVITY_DESC="had a comment deleted"
+                ;;
+              *) 
+                STATUS_LABEL="Comment"; STATUS_COLOR="#0969da"; STATUS_ICON="💬"
+                ACTIVITY_DESC="has a comment"
+                ;;
+            esac
+          fi
+
+          # Format the updated date nicely
+          FORMATTED_DATE=$(date -d "$PR_UPDATED_AT" "+%B %d, %Y %I:%M %p" 2>/dev/null || echo "$PR_UPDATED_AT")
+
+          # Calculate time ago
+          if command -v date >/dev/null 2>&1; then
+            CURRENT_TIME=$(date +%s)
+            UPDATE_TIME=$(date -d "$PR_UPDATED_AT" +%s 2>/dev/null || echo "$CURRENT_TIME")
+            TIME_DIFF=$((CURRENT_TIME - UPDATE_TIME))
+            
+            if [[ $TIME_DIFF -lt 60 ]]; then
+              TIME_AGO="just now"
+            elif [[ $TIME_DIFF -lt 3600 ]]; then
+              MINUTES=$((TIME_DIFF / 60))
+              TIME_AGO="$MINUTES minute$([ $MINUTES -ne 1 ] && echo "s") ago"
+            elif [[ $TIME_DIFF -lt 86400 ]]; then
+              HOURS=$((TIME_DIFF / 3600))
+              TIME_AGO="$HOURS hour$([ $HOURS -ne 1 ] && echo "s") ago"
+            else
+              DAYS=$((TIME_DIFF / 86400))
+              TIME_AGO="$DAYS day$([ $DAYS -ne 1 ] && echo "s") ago"
+            fi
+          else
+            TIME_AGO="recently"
+          fi
+
+          # Work Package link
+          WP_LINK="$OPENPROJECT_BASE_URL/work_packages/$WP_ID"
+
+          # Prepare optional snippet (review/comment) in Markdown
+          SNIPPET=""
+          if [[ "$EVENT" == "pull_request_review" && -n "$REVIEW_BODY" ]]; then
+            CLEAN_REVIEW=$(echo "$REVIEW_BODY" | tr '\r\n' ' ' | sed 's/  */ /g')
+            TRUNCATED_REVIEW=$(echo "$CLEAN_REVIEW" | head -c 280)
+            if [[ ${#CLEAN_REVIEW} -gt 280 ]]; then
+              TRUNCATED_REVIEW="$TRUNCATED_REVIEW..."
+            fi
+            if [[ -n "$TRUNCATED_REVIEW" ]]; then
+              SNIPPET=$'**Review:**\n\n> '"$TRUNCATED_REVIEW"
+            fi
+          elif [[ "$EVENT" == "issue_comment" && -n "$COMMENT_BODY" ]]; then
+            CLEAN_COMMENT=$(echo "$COMMENT_BODY" | tr '\r\n' ' ' | sed 's/  */ /g')
+            TRUNCATED_COMMENT=$(echo "$CLEAN_COMMENT" | head -c 280)
+            if [[ ${#CLEAN_COMMENT} -gt 280 ]]; then
+              TRUNCATED_COMMENT="$TRUNCATED_COMMENT..."
+            fi
+            if [[ -n "$TRUNCATED_COMMENT" ]]; then
+              SNIPPET=$'**Comment:**\n\n> '"$TRUNCATED_COMMENT"
+              if [[ -n "$COMMENT_URL" ]]; then
+                SNIPPET+=$'\n\nComment URL: <'"$COMMENT_URL"'>'
+              fi
+            fi
+          fi
+
+          # Build Markdown activity message (allows small HTML for collapsible details)
+          # Force 16px avatars via resizing proxy to avoid renderer upsizing
+          ACTOR_AVATAR_URL="https://images.weserv.nl/?url=avatars.githubusercontent.com/$ACTIVITY_USER&w=16&h=16&fit=cover"
+          AUTHOR_AVATAR_URL="https://images.weserv.nl/?url=avatars.githubusercontent.com/$PR_AUTHOR_LOGIN&w=16&h=16&fit=cover"
+
+          # Badge helpers (chips)
+          urlencode() { jq -nr --arg s "$1" '$s|@uri'; }
+          badge() {
+            # $1=label $2=message $3=color(hex or named)
+            local label="$1"; local msg="$2"; local color="$3"
+            if [[ -z "$msg" ]]; then echo ""; return; fi
+            if [[ -z "$color" ]]; then color="6a737d"; fi
+            local label_enc msg_enc
+            label_enc=$(urlencode "$label")
+            msg_enc=$(urlencode "$msg")
+            echo "![${label}](https://img.shields.io/badge/${label_enc}-${msg_enc}-${color}?style=flat-square)&nbsp;"
+          }
+          STATUS_COLOR_HEX=$(echo "$STATUS_COLOR" | sed 's/^#//')
+          STATUS_LABEL_ENC=$(urlencode "$STATUS_LABEL")
+          ACTION_LABEL_ENC=$(urlencode "$ACTION")
+          # Simpler event text to avoid parser issues
+          EVENT_TEXT="$EVENT $ACTION"
+          EVENT_TEXT=${EVENT_TEXT%% }  # trim possible trailing space
+          EVENT_BADGE_VAL_ENC=$(urlencode "$EVENT_TEXT")
+          TYPE_LABEL="PR"
+          if [[ "$EVENT" == "pull_request_review" ]]; then TYPE_LABEL="Review"; fi
+          if [[ "$EVENT" == "issue_comment" ]]; then TYPE_LABEL="Comment"; fi
+          TYPE_LABEL_ENC=$(urlencode "$TYPE_LABEL")
+          BASE_LABEL_ENC=$(urlencode "$PR_BASE_REF")
+          HEAD_LABEL_ENC=$(urlencode "$PR_HEAD_REF")
+
+          BADGE_TYPE=$(badge "Type" "$TYPE_LABEL" "0e8a16")
+          BADGE_STATUS=$(badge "Status" "$STATUS_LABEL" "$STATUS_COLOR_HEX")
+          BADGE_ACTION=$(badge "Action" "$ACTION" "$STATUS_COLOR_HEX")
+          BADGE_EVENT=$(badge "Event" "$EVENT" "6a737d")
+
+          BADGES="$BADGE_TYPE $BADGE_STATUS $BADGE_ACTION $BADGE_EVENT"
+
+          # Add per-event chips
+          if [[ "$EVENT" == "pull_request_review" ]]; then
+            REVIEW_STATE_LABEL_ENC=$(urlencode "$REVIEW_STATE")
+            REVIEW_COLOR="0969da"
+            if [[ "$REVIEW_STATE" == "approved" ]]; then REVIEW_COLOR="1f883d"; fi
+            if [[ "$REVIEW_STATE" == "changes_requested" ]]; then REVIEW_COLOR="cf222e"; fi
+            BADGE_REVIEW=$(badge "Review" "$REVIEW_STATE" "$REVIEW_COLOR")
+            BADGES="$BADGES $BADGE_REVIEW"
+          elif [[ "$EVENT" == "issue_comment" ]]; then
+            COMMENT_COLOR="0969da"
+            if [[ "$ACTION" == "edited" ]]; then COMMENT_COLOR="8250df"; fi
+            if [[ "$ACTION" == "deleted" ]]; then COMMENT_COLOR="cf222e"; fi
+            BADGE_COMMENT=$(badge "Comment" "$ACTION" "$COMMENT_COLOR")
+            BADGES="$BADGES $BADGE_COMMENT"
+          fi
+
+          # Safe PR URL (prefer canonical GitHub path; fallback to API html_url)
+          SAFE_PR_URL=""
+          if [[ -n "$REPO" && -n "$PR_NUM" ]]; then
+            SAFE_PR_URL="https://github.com/$REPO/pull/$PR_NUM"
+          elif [[ -n "$PR_URL" ]]; then
+            SAFE_PR_URL="$PR_URL"
+          fi
+
+          # View PR badge (linked) with PR title
+          PR_TITLE_CLEAN=$(echo "$PR_TITLE" | tr '\r\n' ' ' | sed 's/  */ /g')
+          if [[ ${#PR_TITLE_CLEAN} -gt 60 ]]; then PR_TITLE_SHORT="${PR_TITLE_CLEAN:0:60}…"; else PR_TITLE_SHORT="$PR_TITLE_CLEAN"; fi
+          PR_BADGE_MSG=$(urlencode "$PR_TITLE_SHORT")
+          BADGE_VIEW_PR="[![View](https://img.shields.io/badge/View-${PR_BADGE_MSG}-0969da?style=flat-square&logo=github)]($SAFE_PR_URL)"
+          BADGES="$BADGES $BADGE_VIEW_PR"
+          MARKDOWN=$(cat <<EOF
+          <details><summary><strong>$STATUS_ICON $STATUS_LABEL — Pull Request Activity</strong></summary>
+
+          <br/>
+
+          $BADGES
+
+          $ACTIVITY_ICON [@$ACTIVITY_USER]($ACTIVITY_USER_URL) $ACTIVITY_DESC.
+
+          | **Field** | **Details** |
+          |---|---|
+          | Event | $EVENT ($ACTION) |
+          | Repository | <u>[$REPO](https://github.com/$REPO)</u> |
+          | Requested From | $(
+            if [[ "$ACTION" == "review_requested" || "$ACTION" == "review_request_removed" ]]; then
+              if [[ -n "$REQUESTED_REVIEWER_LOGIN" ]]; then
+                echo "<u>[@$REQUESTED_REVIEWER_LOGIN](https://github.com/$REQUESTED_REVIEWER_LOGIN)</u>"
+              elif [[ -n "$REQUESTED_TEAM_SLUG" && -n "$ORG" ]]; then
+                TEAM_NAME_DISPLAY="$REQUESTED_TEAM_NAME"; if [[ -z "$TEAM_NAME_DISPLAY" ]]; then TEAM_NAME_DISPLAY="$REQUESTED_TEAM_SLUG"; fi
+                echo "<u>[$TEAM_NAME_DISPLAY](https://github.com/orgs/$ORG/teams/$REQUESTED_TEAM_SLUG)</u>"
+              else
+                echo "—"
+              fi
+            else
+              echo "—"
+            fi
+          ) |
+          | Branches | $PR_HEAD_REF → $PR_BASE_REF |
+          | PR Author | [![$PR_AUTHOR_LOGIN]($AUTHOR_AVATAR_URL)]($PR_AUTHOR_URL) <u>[@$PR_AUTHOR_LOGIN]($PR_AUTHOR_URL)</u> |
+          | Actor | [![$ACTIVITY_USER]($ACTOR_AVATAR_URL)]($ACTIVITY_USER_URL) <u>[@$ACTIVITY_USER]($ACTIVITY_USER_URL)</u> |
+          | Work Package | <u>[#$WP_ID]($WP_LINK)</u> |
+          | When | $FORMATTED_DATE ($TIME_AGO) |
+          EOF
+          )
+
+          if [[ -n "$SNIPPET" ]]; then
+            MARKDOWN="$MARKDOWN
+
+            $SNIPPET"
+          fi
+
+                    MARKDOWN="$MARKDOWN
+
+            *Automatically generated by GitHub Actions*
+
+            </details>"
+
+
+          # Debug: Show what we're posting
+          echo "=== Activity Details ==="
+          echo "Event: $EVENT"
+          echo "Action: $ACTION"
+          echo "Actor: $ACTIVITY_USER"
+          echo "Description: $ACTIVITY_DESC"
+          echo "Comment Body Length: ${#COMMENT_BODY}"
+          echo "Review Body Length: ${#REVIEW_BODY}"
+          echo "========================"
+
+          # Wrap into JSON payload (as raw markdown)
+          PAYLOAD=$(jq -n --arg raw "$MARKDOWN" '{comment:{raw:$raw}}')
+
+          echo "Posting to OpenProject /work_packages/$WP_ID/activities ..."
+
+          RESP=$(curl -sS -w "\n%{http_code}" \
+            -u "apikey:$OPENPROJECT_API_TOKEN" \
+            -H "Content-Type: application/json" \
+            -X POST \
+            -d "$PAYLOAD" \
+            "$OPENPROJECT_BASE_URL/api/v3/work_packages/$WP_ID/activities")
+
+          BODY=$(echo "$RESP" | sed '$d')
+          CODE=$(echo "$RESP" | tail -n1)
+
+          if [[ "$CODE" == "201" ]]; then
+            echo "✅ Activity created successfully."
+            echo "🔗 View at: $WP_LINK"
+          elif [[ "$CODE" == "422" ]]; then
+            echo "⚠️ Validation error ($CODE). Check Work Package ID exists and is accessible."
+            echo "Response: $BODY"
+          elif [[ "$CODE" == "403" ]]; then
+            echo "🔒 Permission denied ($CODE). Check API token permissions."
+            echo "Response: $BODY"
+          elif [[ "$CODE" == "404" ]]; then
+            echo "❓ Work Package #$WP_ID not found ($CODE)."
+            echo "Response: $BODY"
+          else
+            echo "❌ Request failed with HTTP $CODE"
+            echo "Response: $BODY"
+          fi
+          # Don't fail the workflow even if OpenProject API fails
+          exit 0
