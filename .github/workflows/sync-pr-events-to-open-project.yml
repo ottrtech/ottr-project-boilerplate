@@ -537,6 +537,5 @@ jobs:
             echo "❌ Request failed with HTTP $CODE"
             echo "Response: $BODY"
           fi
-
           # Don't fail the workflow even if OpenProject API fails
           exit 0
