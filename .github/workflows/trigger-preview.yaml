@@ -56,7 +56,7 @@ jobs:
         run: |
           PR_URL="https://github.com/${{ github.repository_owner }}/${{ github.event.repository.name }}/pull/${{ github.event.number }}"
           WP_URL="${{ env.OPENPROJECT_BASE_URL }}/work_packages/${{ steps.extract_wp.outputs.work_package_id }}"
-          gh pr comment ${{ github.event.number }} -b "🚀 Preview deployment: ${{ steps.seturl.outputs.url }}\n"
+          gh pr comment ${{ github.event.number }} -b "🚀 Preview deployment: ${{ steps.seturl.outputs.url }}"
 
       - name: Get PR title
         id: pr_title
