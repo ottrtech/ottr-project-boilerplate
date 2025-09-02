@@ -1,27 +1,23 @@
-import { ButtonHTMLAttributes, ReactNode } from "react";
+import React from "react";
 import { twMerge } from "tailwind-merge";
-import style from "./index.module.scss";
+import styles from "./index.module.scss";
 
-interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  variant: "filled" | "outlined";
-  size: "small" | "nav"; // button size
-  label: ReactNode;
-  className?: string;
-}
+type ButtonProps = {
+  variant?: "primary" | "secondary";
+  onClick?: () => void;
+  children: React.ReactNode;
+};
 
-export const Button = ({
-  label,
-  variant,
-  size,
-  className,
-  ...rest
-}: ButtonProps) => {
+const Button: React.FC<ButtonProps> = ({
+  variant = "primary",
+  onClick,
+  children,
+}) => {
   return (
-    <button
-      className={twMerge(style.button, style[variant], style[size], className)}
-      {...rest}
-    >
-      <span className="z-10">{label}</span>
+    <button onClick={onClick} className={twMerge(styles.btn, styles[variant])}>
+      {children}
     </button>
   );
 };
+
+export default Button;
