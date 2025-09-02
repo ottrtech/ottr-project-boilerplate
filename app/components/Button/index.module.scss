@@ -1,0 +1,25 @@
+@use "main";
+
+.button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  position: relative;
+  padding-inline: main.rem(24);
+  cursor: pointer;
+}
+
+.filled {
+}
+
+.outlined {
+}
+
+.small {
+  height: main.rem(48);
+}
+
+.nav {
+  height: main.rem(40);
+}
